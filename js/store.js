@@ -61,14 +61,16 @@ function enqueue(col, id, op, delay) {
 
 async function drain(key, q) {
   if (q.running) return;
+  let refused = false;
   q.running = true; store.saving++; emit();
   while (q.next) {
     const op = q.next; q.next = null;
-    try { await write(key, op); store.error = ''; }
-    catch (e) { fail(e); }
+    try { await write(key, op); store.error = ''; refused = false; }
+    catch (e) { fail(e); refused = true; }
   }
   q.running = false; store.saving--;
   if (!q.next) queue.delete(key);
+  if (refused && store.mode === 'shared') apply(key.split('/')[0]); // put back what is really saved
   emit();
 }
 
@@ -126,15 +128,19 @@ async function startLocal() {
 }
 
 /* ---------- shared storage ---------- */
+const saved = {}; // the last confirmed copy of each collection
+function apply(col) {
+  // Keep our own unsaved edits; take everything else from the store.
+  const mine = id => queue.has(col + '/' + id);
+  store.data = { ...store.data, [col]: [...(saved[col] || []).filter(x => !mine(x.id)), ...store.data[col].filter(x => mine(x.id))] };
+}
 function startShared() {
   const ready = new Set();
   const late = setTimeout(() => { store.slow = true; emit(); }, 10000);
   for (const col of COLLECTIONS) {
     db.collection(col).onSnapshot(snap => {
-      // Keep our own unsaved edits; take everything else from the store.
-      const mine = id => queue.has(col + '/' + id);
-      const theirs = snap.docs.filter(d => !mine(d.id)).map(d => ({ ...d.data(), id: d.id }));
-      store.data = { ...store.data, [col]: [...theirs, ...store.data[col].filter(x => mine(x.id))] };
+      saved[col] = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+      apply(col);
       if (!snap.metadata.fromCache) ready.add(col);
       if (ready.size === COLLECTIONS.length) { clearTimeout(late); store.slow = false; store.mode = 'shared'; }
       emit();
